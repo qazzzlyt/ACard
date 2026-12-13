@@ -4741,6 +4741,23 @@ def gen_ocr_variants(word, lang, cap=100):
     return out
 
 
+# old-form kanji -> the modern form, written in pairs. The OCR sometimes reads
+# a character as its old form (怒髪天 as 怒髮天), and some texts do use them
+_OLD_NEW = (
+    '亞亜惡悪壓圧圍囲醫医爲為壹壱稻稲飮飲隱隠營営榮栄衞衛驛駅圓円緣縁艷艶應応歐欧毆殴櫻桜奧奥橫横溫温穩穏假仮價価畫画會会壞壊懷懐繪絵'
+    '槪概擴拡殼殻覺覚學学嶽岳樂楽渴渇鐮鎌勸勧卷巻寬寛歡歓罐缶觀観關関陷陥顏顔歸帰氣気龜亀僞偽戲戯犧犠舊旧據拠擧挙虛虚峽峡挾挟狹狭鄕郷'
+    '曉暁區区驅駆勳勲薰薫徑径惠恵揭掲溪渓經経繼継莖茎螢蛍輕軽鷄鶏藝芸擊撃缺欠儉倹劍剣圈圏檢検權権獻献硏研縣県險険顯顕驗験嚴厳效効廣広'
+    '恆恒鑛鉱號号國国黑黒碎砕濟済齋斎劑剤册冊雜雑參参慘惨棧桟蠶蚕贊賛殘残絲糸齒歯兒児辭辞濕湿實実舍舎寫写釋釈壽寿收収從従澁渋獸獣縱縦'
+    '肅粛處処緖緒敍叙將将稱称涉渉燒焼證証奬奨條条狀状乘乗淨浄剩剰疊畳孃嬢讓譲釀醸觸触囑嘱眞真寢寝愼慎盡尽圖図粹粋醉酔穗穂隨随髓髄樞枢'
+    '數数瀨瀬聲声靜静齊斉攝摂竊窃專専戰戦淺浅潛潜纖繊踐践錢銭禪禅曾曽雙双壯壮搜捜插挿巢巣爭争瘦痩窗窓總総莊荘裝装騷騒增増藏蔵臟臓卽即'
+    '屬属續続墮堕對対體体帶帯滯滞臺台瀧滝擇択澤沢單単擔担膽胆團団彈弾斷断癡痴遲遅晝昼蟲虫鑄鋳廳庁徵徴聽聴敕勅鎭鎮遞逓鐵鉄轉転點点傳伝'
+    '黨党盜盗燈灯當当鬭闘德徳獨独讀読屆届貳弐惱悩腦脳霸覇拜拝廢廃賣売麥麦發発髮髪拔抜晚晩蠻蛮祕秘濱浜甁瓶拂払佛仏倂併竝並變変邊辺步歩'
+    '寶宝沒没飜翻每毎萬万滿満麵麺默黙餠餅彌弥譯訳藥薬與与豫予餘余譽誉搖揺樣様謠謡來来賴頼亂乱覽覧龍竜兩両獵猟綠緑淚涙壘塁禮礼勵励戾戻'
+    '靈霊齡齢曆暦歷歴戀恋鍊錬爐炉勞労樓楼錄録灣湾搔掻蟬蝉頰頬塡填剝剥噓嘘鷗鴎嚙噛瀆涜堯尭槇槙遙遥瑤瑶絕絶產産眾衆內内黃黄靑青淸清旣既'
+    '郞郎鬪闘敎教强強彥彦說説悅悦稅税脫脱銳鋭閱閲戶戸尙尚吳呉吿告姬姫屛屏污汚辯弁辨弁瓣弁鹽塩隸隷麴麹鹼鹸繡繍囊嚢簞箪蠟蝋攪撹鶯鴬濤涛'
+    '檜桧藪薮籠篭灌潅諫諌頸頚冰氷壻婿棊碁牀床摑掴屢屡蘆芦蘂蕊賤賎鰺鯵嘅慨壺壷讚讃襃褒痲麻嶋島嶌島峯峰煇輝兔兎曻昇絋紘裡裏')
+OLD_KANJI = {ord(a): b for a, b in zip(_OLD_NEW[::2], _OLD_NEW[1::2])}
+
 _HAN_RE = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]')
 _KANA_RE = re.compile(r'[\u3041-\u309f\u30a1-\u30ff\uff66-\uff9f]')
 
@@ -4877,6 +4894,10 @@ def search_dict(word):
             hira = kata_to_hira(word)
             if hira != word:
                 candidates += get_base_forms(hira, with_trunc=False)
+            # after the word as read: 龍 and 國 are headwords of their own
+            modern = word.translate(OLD_KANJI)
+            if modern != word:
+                candidates += get_base_forms(modern, with_trunc=False)
             # honorific お/ご, dropped only when a kanji follows it. The
             # kanji test is what keeps おとこ and おかしい from being
             # mangled into とこ and かしい. Listed before the truncations
@@ -4889,6 +4910,9 @@ def search_dict(word):
             # prefix truncations are NOT high matches: they may only
             # rescue the primary dict, never pull in another language
             _add_truncs(word, kata_to_hira)
+            if modern != word:
+                _add_truncs(modern, kata_to_hira)
+                trunc_forms.sort(key=len, reverse=True)  # longest first
         elif src == '中文':
             if not _trad_map:
                 _load_trad_map(_conn_dict)
