@@ -1,4 +1,4 @@
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 # ── Auto-updater ──────────────────────────────────────────────────────────────
 import hashlib, json, os, shutil, subprocess, sys
@@ -766,6 +766,12 @@ UI_TEXT = {
     'quit': ('Quit', '退出'),
     'processing': ('Previous note under processing...', '上一词条处理中...'),
     'no_ocr_result': ('No text detected', '未检测到文字'),
+    'save_failed': ('Not saved to Anki - click save again in a moment',
+                    '没存进 Anki，稍后再点一次保存'),
+    'delete_failed': ('Not deleted in Anki - the card is still there',
+                      '没在 Anki 里删掉，卡还在'),
+    'note_gone': ('This card is no longer in Anki', '这张卡在 Anki 里已经没有了'),
+    'note_unread': ('Could not read the card from Anki', '没能从 Anki 读到这张卡'),
     'donate': ('Donate', '捐助'),
     'afadian': ('afadian', '爱发电'),
     'patreon': ('Patreon', 'Patreon'),
@@ -968,9 +974,13 @@ def open_anki(anki_path, wait=600):
         if anki_just_closed:
             time.sleep(2)
 
-        # open anki
+        # open anki - unless it runs already: the launcher's Anki runs from
+        # AnkiProgramFiles, Anki 26.x (and older installs) as the anki.exe in
+        # config itself - the same test as the AnkiConnect install above
         for proc in psutil.process_iter(['exe']):
-            if proc.info['exe'] and 'AnkiProgramFiles' in proc.info['exe']:
+            exe = proc.info['exe'] or ''
+            if 'AnkiProgramFiles' in exe or (
+                    os.path.normcase(exe) == os.path.normcase(anki_path)):
                 alog('Anki is running (pid %d)' % proc.pid)
                 break
         else:
@@ -1042,6 +1052,15 @@ def check_dup():
 
 
 def qmsg(str):
+    # message boxes belong to the GUI thread: from any other thread (open_anki
+    # is reached from worker threads) the box is handed over, not built here
+    if threading.current_thread() is not threading.main_thread():
+        w = globals().get('window')
+        if w is not None:
+            w.ui_call_signal.emit(lambda s=str: qmsg(s))
+        else:
+            print('message (no window yet): %s' % str)
+        return
     msg = QMessageBox()
     msg.setWindowTitle(ui('messagebox_title'))
     msg.setText(str)
@@ -1092,10 +1111,22 @@ def _wm_to_btn_str(wParam, lParam):
     return None
 
 
+def _hide_on_click_away(x, y):
+    # GUI thread: with auto-hide armed, a left click outside the window
+    # hides it. The mouse hook only passes the click point on - Qt reads
+    # inside a low-level hook slow it down, and Windows silently removes
+    # a hook that answers too slowly
+    global hide_on_click
+    if (hide_on_click and window.isVisible()
+            and QApplication.activePopupWidget() is None
+            and not window.geometry().contains(QPoint(x, y))
+            and window.stack.currentIndex() != 1):
+        window.hide()
+        hide_on_click = False
+
+
 def _mouse_hook_proc(nCode, wParam, lParam):
-    global lock_length, _rb_down_suppressed, last_slider_time_ms, hide_on_click
-    if nCode >= 0 and pressed_mouse_hotkey(wParam, lParam):  # HKDEBUG
-        hk_log(f'MOUSE {_wm_to_btn_str(wParam, lParam)}')    # HKDEBUG
+    global lock_length, _rb_down_suppressed, last_slider_time_ms
 
     def passthrough():
         return windll.user32.CallNextHookEx(None, nCode, wParam,
@@ -1123,12 +1154,9 @@ def _mouse_hook_proc(nCode, wParam, lParam):
             if _rb_down_suppressed:
                 _rb_down_suppressed = False
                 return 1
-        if wParam == WM_LBUTTONDOWN:
-            if window.isVisible():
-                info = cast(lParam, POINTER(MSLLHOOKSTRUCT))[0]
-                if hide_on_click and QApplication.activePopupWidget() is None and not window.geometry().contains(QPoint(info.pt.x,info.pt.y)) and window.stack.currentIndex() != 1:
-                    window.hide_signal.emit()
-                    hide_on_click = False
+        if wParam == WM_LBUTTONDOWN and hide_on_click:
+            info = cast(lParam, POINTER(MSLLHOOKSTRUCT))[0]
+            window.click_away_signal.emit(info.pt.x, info.pt.y)
         return passthrough()
 
     elif hotkey_mode == 2:
@@ -1205,8 +1233,6 @@ def on_press(key):
     global current_modifiers, lock_length
     if key in MODIFIER_KEYS:
         current_modifiers.add(key)
-    if pressed_keyboard_hotkey(key):   # HKDEBUG
-        hk_log(f'KEY {key}')           # HKDEBUG
     if hotkey_mode == 0:
         if key not in MODIFIER_KEYS:  # only record when a non-modifier key is pressed
             mods = []
@@ -1326,105 +1352,6 @@ def on_release(key):
     global current_modifiers
     if key in MODIFIER_KEYS:
         current_modifiers.discard(key)
-
-
-# ==== HKDEBUG BEGIN — delete this whole block when done =====================
-HK_DEBUG = True
-
-
-def hk_log(what):
-    """One line per press of the configured hotkey, dumping everything that
-    can affect whether the hotkey fires and whether snip can be exited.
-
-    The format is uniform on purpose: every field is key=value, no value
-    ever contains a space, and fields are separated by exactly one space -
-    so any single field greps cleanly out of the log.
-
-    Runs on the mouse-hook thread, so every read is defensive: one broken
-    field must never cost the whole line.
-    """
-    if not HK_DEBUG:
-        return
-
-    def g(fn):
-        """fn()'s value as a space-free string; never raises."""
-        try:
-            v = fn()
-        except Exception as e:
-            return '<%s>' % type(e).__name__
-        if v is True:
-            return '1'
-        if v is False:
-            return '0'
-        return str(v).replace(' ', '')
-
-    def fmt_hk():
-        out = []
-        for h in config['hotkey']:
-            if h.get('type') == 'mouse':
-                out.append('mouse:%s' % h.get('button'))
-            else:
-                out.append('kb:%s' % '+'.join(
-                    list(h.get('modifiers') or []) + [str(h.get('key', ''))]))
-        return ','.join(out) or '-'
-
-    def fmt_pt(p):
-        return '%d,%d' % (p.x(), p.y()) if p is not None else '-'
-
-    try:
-        s = globals().get('snip')
-        w = globals().get('window')
-        now = time.time()
-        fields = (
-            # when, and which hotkey fired
-            ('at', datetime.now().strftime('%H:%M:%S.%f')[:-3]),
-            ('src', str(what).replace(' ', ':')),
-            # what decides whether the hotkey fires at all
-            ('mode', g(lambda: hotkey_mode)),
-            ('hk', g(fmt_hk)),
-            ('since_openclose', g(lambda: round(now - _snip_open_close_time, 2))),
-            ('rb_supp', g(lambda: _rb_down_suppressed)),
-            ('mods', g(lambda: '+'.join(sorted(str(m)[4:]
-                                               for m in current_modifiers)) or '-')),
-            ('kb_alive', g(lambda: keyboard_listener.is_alive())),
-            # snip state: a stuck drag / virtual cursor blocks the exit
-            ('snip_id', g(lambda: id(s) % 100000 if s is not None else '-')),
-            ('snip_vis', g(lambda: s.isVisible())),
-            ('drag', g(lambda: s.dragging)),
-            ('pos_start', g(lambda: fmt_pt(s.start_pos))),
-            ('pos_end', g(lambda: fmt_pt(s.end_pos))),
-            ('raw_on', g(lambda: s._raw_on)),
-            ('vmode', g(lambda: s._vmode)),
-            ('vdrag_slider', g(lambda: s._vslider_drag)),
-            ('vdrag_panel', g(lambda: s._vpanel_drag)),
-            ('vhover', g(lambda: s._vhover)),
-            ('slider', g(lambda: s.slider.value())),
-            ('slider_max', g(lambda: s.slider.maximum())),
-            ('scroll', g(lambda: s._scroll_step)),
-            ('last_ms', g(lambda: s.last_slider_time_ms)),
-            # close_snip does screenshot[slider.value()] -> IndexError risk
-            ('shots', g(lambda: len(screenshot))),
-            ('shot_thread', g(lambda: screenshot_thread_handle.is_alive())),
-            ('shot_stop', g(lambda: screenshot_thread_stop.is_set())),
-            ('lock', g(lambda: lock_length)),
-            ('users', g(lambda: screenshot_users)),
-            # all four 0 while nothing is running means a round died halfway
-            # and every later check_processing will burn its full 5 s
-            ('rd_display', g(lambda: round_display.is_set())),
-            ('rd_anki_id', g(lambda: round_anki_id_generated.is_set())),
-            ('rd_audio_done', g(lambda: round_audio_analysis_start_time_done.is_set())),
-            ('rd_audio_sent', g(lambda: round_anki_audio_sent.is_set())),
-            # window + signal wiring; close_recv > 1 means duplicate connects
-            ('win_vis', g(lambda: w.isVisible())),
-            ('page', g(lambda: w.stack.currentIndex())),
-            ('hide_on_click', g(lambda: hide_on_click)),
-            ('close_recv', g(lambda: w.receivers(w.close_snip_signal))),
-        )
-        print('[HK] ' + ' '.join('%s=%s' % kv for kv in fields))
-    except Exception as e:
-        print('[HK] log failed: %r' % (e,))
-
-# ==== HKDEBUG END ==========================================================
 
 
 _snip_open_close_time = 0
@@ -1633,8 +1560,32 @@ def screenshot_login():
         lock_length = len(screenshot)  # lock screenshot length to avoid deleting frames when it is used by main thread
 
 
+# per thread: has this thread's stage of a capture round let the frames go
+# (out), or handed the round on to the next stage (passed)? Read by
+# _round_failed when a stage raises half way
+_round_tl = threading.local()
+
+
+def _round_start():
+    _round_tl.out = False
+    _round_tl.passed = False
+
+
+def _round_failed(stage):
+    # a stage of a capture round raised: close the round - free its frames
+    # and set its events - unless it was already let go or handed on
+    print('round: %s failed\n%s'
+          % (stage, __import__('traceback').format_exc()))
+    if getattr(_round_tl, 'passed', False):
+        return
+    if not getattr(_round_tl, 'out', True):
+        screenshot_logout()
+    round_finish_all()
+
+
 def screenshot_logout():
     global screenshot_users, lock_length
+    _round_tl.out = True
     with lock:  # lock screenshot length to avoid deleting frames when it is used by main thread
         screenshot_users -= 1
         if screenshot_users <= 0:
@@ -2429,11 +2380,14 @@ class Snip(QWidget):
                     self.hint_label.deleteLater()
         self._in_lookup = True                   # start() checks it
         ttt(0, 'ocr start')
+        _round_start()
         try:
             run_ocr_and_display(
                 ocr, on_error, cropped, self.background, self.slider.value(),
                 rect, audio_bytes, audio_start_time,
                 audio_end_time)  # test need better thread arrangement
+        except Exception:
+            _round_failed('run_ocr_and_display')
         finally:
             self._in_lookup = False
             # no word found (the window is not re-shown) or an error: bring
@@ -2567,6 +2521,7 @@ def run_ocr_and_display(ocr, on_error, image, qimg_full, snip_index, rect,
             ttt('h', 'show the window')  # test
             QTimer.singleShot(300, lambda w=word: size_self_check(w))  # test
             round_display.set()
+            _round_tl.passed = True      # after_display owns the round now
             threading.Thread(target=after_display,
                              args=(word_info, word, points, audio_bytes,
                                    snip_index, audio_start_time,
@@ -2685,9 +2640,18 @@ def size_self_check(word):
         print('[size] check failed: ' + repr(e))
 
 
-def after_display(word_info, word, points, audio_bytes, snip_index,
-                  audio_start_time, audio_end_time, rect, qimg_full,
-                  merge_target=None):
+def after_display(*args, **kwargs):
+    # thread body: a failure closes the round (_round_failed)
+    _round_start()
+    try:
+        _after_display(*args, **kwargs)
+    except Exception:
+        _round_failed('after_display')
+
+
+def _after_display(word_info, word, points, audio_bytes, snip_index,
+                   audio_start_time, audio_end_time, rect, qimg_full,
+                   merge_target=None):
     # create new note in anki
     word_info['word'] = word
     window._qt_caps = None
@@ -2701,6 +2665,7 @@ def after_display(word_info, word, points, audio_bytes, snip_index,
     anki_new_note_thread = threading.Thread(target=anki_new_note,args=(word_info,qimg_full,anki_new_note_time_stamp,merge_target),daemon=True)
     anki_new_note_thread.start()
     if len(audio_bytes) > 0:
+        _round_tl.passed = True      # process_audio owns the round now
         threading.Thread(target=process_audio,args=(audio_bytes,audio_start_time, points, snip_index, audio_end_time, rect, word, anki_new_note_time_stamp,anki_new_note_thread,word_info.get('spell') or word),daemon=True,).start()
     else:
         anki_new_note_thread.join()
@@ -2765,7 +2730,16 @@ def log_detect_trace(word, mp3_name, frame_duration_ms, audio_start_time,
     sys.stdout.write('\n'.join(lines) + '\n')
 
 
-def process_audio(audio_bytes,audio_start_time,points,snip_index,audio_end_time,rect,word,anki_new_note_time_stamp,anki_new_note_thread,spell=''):
+def process_audio(*args, **kwargs):
+    # thread body: a failure closes the round (_round_failed)
+    _round_start()
+    try:
+        _process_audio(*args, **kwargs)
+    except Exception:
+        _round_failed('process_audio')
+
+
+def _process_audio(audio_bytes,audio_start_time,points,snip_index,audio_end_time,rect,word,anki_new_note_time_stamp,anki_new_note_thread,spell=''):
 
     # debug dump folder, see DEBUG_DUMP; None turns every dump write off
     folder_path = None
@@ -3795,10 +3769,13 @@ def anki_new_note(fields, qimg_full, anki_new_note_time_stamp,
             img_bytes,
             anki_l0_stem(fields['word'], anki_new_note_time_stamp)
             + '_p' + anki_l0_quad(fields.get('position', '')) + '.jpg')
-        if screenshot_name:
-            fields['screenshot'] = f'<img src="{screenshot_name["result"]}">'
+        stored = (screenshot_name or {}).get('result')
+        if stored and not screenshot_name.get('error'):
+            fields['screenshot'] = f'<img src="{stored}">'
         else:
-            alog('storeMediaFile: no answer from Anki')
+            # no picture rather than <img src="None">
+            alog('storeMediaFile (screenshot) failed: %s'
+                 % ((screenshot_name or {}).get('error') or 'no answer'))
     fields.pop('position', None)   # the quad lives in the filename now
     if merge_target and fields.get('screenshot'):
         if anki_merge_into(merge_target, fields):
@@ -3875,16 +3852,36 @@ def anki_download_media(filename):
     return base64.b64decode(b64)
 
 
-def anki_get_and_display(anki_id, anki_check):
+def anki_get_and_display(anki_id, anki_check, blank_on_fail=False):
     global anki_check_needed
     anki_check_needed = anki_check
     anki_sync_yield()       # user first: our sync stops before the read
     result = invoke('notesInfo', notes=[int(anki_id)])
-    # test need to consider when note deleted in anki
-    fields = result['result'][0]['fields']
+    info = (result or {}).get('result') or [None]
+    fields = info[0].get('fields') if isinstance(info[0], dict) else None
+    if not fields:
+        # nothing to show: Anki did not answer, or the note is gone
+        # (deleted in Anki) - then it leaves the history too
+        gone = bool(result) and not result.get('error')
+        alog('show note %s: %s' % (anki_id, 'gone from Anki' if gone else
+                                   (result or {}).get('error') or 'no answer'))
+        if gone:
+            for i in range(len(anki_list)):
+                if str(anki_list[i][0]) == str(anki_id):
+                    anki_list.pop(i)
+                    break
+        if blank_on_fail:           # the card on show was just deleted
+            window.word.setText('')
+            window_display_word_blank()
+        window._toast = Toast(ui('note_gone' if gone else 'note_unread'),
+                              duration=3000)
+        return None
     pixmap = QPixmap()
-    pixmap.loadFromData(
-        anki_download_media(fields['screenshot']['value'].split('"')[1]))
+    shots = re.findall(r'src="([^"]+)"', fields['screenshot']['value'])
+    if shots:                       # a note may have no picture left
+        img = anki_download_media(shots[0])
+        if img:
+            pixmap.loadFromData(img)
     # another note is about to fill the window: until its id is set below,
     # comparing against the previous note's snapshot would light save up
     window.anki_id = None
@@ -3960,27 +3957,43 @@ def anki_delete_note():  # test need more detailed delete
                         'value'].count('<img') >= 2:
                     if not ask_front(ui('delete_dup')):
                         return
-            spell_index_forget(window.anki_id)
-        threading.Thread(target=invoke,
-                         args=("deleteNotes", ),
-                         kwargs={
-                             "notes": [int(window.anki_id)]
-                         },
+        nid = int(window.anki_id)
+        # the history entry (and the merge index entry) go only once Anki
+        # says the note is gone: _delete_note_answered
+        threading.Thread(target=_delete_note_worker, args=(nid,),
                          daemon=True).start()
-        for i in range(len(anki_list)):
-            if str(anki_list[i][0]) == str(window.anki_id):
-                anki_list.remove(anki_list[i])
-                break
-        # display the older card in list
-        if anki_list:
-            if i == len(
-                    anki_list
-            ):  # display the newer card if deleted card is the oldest one
-                i -= 1
-            anki_get_and_display(anki_list[i][0], False)
+        ids = [str(x[0]) for x in anki_list]
+        at = ids.index(str(nid)) if str(nid) in ids else None
+        rest = [x for x in anki_list if str(x[0]) != str(nid)]
+        # anki_list is newest first: show the card saved right after the
+        # deleted one (one place up); when the deleted card was the newest,
+        # or not in the list at all, show the newest card left
+        if rest:
+            i = at - 1 if at else 0
+            anki_get_and_display(rest[i][0], False, blank_on_fail=True)
         else:
             window.word.setText('')
             window_display_word_blank()
+
+
+def _delete_note_worker(nid):
+    r = invoke('deleteNotes', notes=[nid])
+    err = r.get('error') if r else 'no answer'
+    window.ui_call_signal.emit(lambda: _delete_note_answered(nid, err))
+
+
+def _delete_note_answered(nid, err):
+    # GUI thread, once Anki has answered a delete
+    if err:
+        alog('delete: deleteNotes failed: %s' % err)
+        window._toast = Toast(ui('delete_failed'), duration=3000)
+        return
+    if config['anki_combine_dup']:
+        spell_index_forget(nid)
+    for i in range(len(anki_list)):
+        if str(anki_list[i][0]) == str(nid):
+            anki_list.pop(i)
+            break
 
 
 anki_pending_note = 0
@@ -4172,12 +4185,22 @@ def invoke(action, **params):
                      % action)
                 window.show_msg_signal.emit(ui('no_anki_connection'))
                 return
-    return requests.post(ANKI_URL,
-                         json={
-                             "action": action,
-                             "params": params,
-                             "version": 6
-                         }).json()
+    # give up on a call Anki never answers: 3 s on the GUI thread (normally
+    # ~0.06 s; a big background read can hold Anki's queue ~1.8 s), 15 s on
+    # worker threads. No answer or a garbled one = None, as if Anki were
+    # closed. A write Anki finishes late may still land
+    on_gui = threading.current_thread() is threading.main_thread()
+    try:
+        return requests.post(ANKI_URL,
+                             json={
+                                 "action": action,
+                                 "params": params,
+                                 "version": 6
+                             },
+                             timeout=(2, 3 if on_gui else 15)).json()
+    except (requests.RequestException, ValueError) as e:
+        alog('%s: no answer from Anki (%s)' % (action, type(e).__name__))
+        return None
 
 
 def anki_connect_is_running():
@@ -4383,11 +4406,19 @@ def save_word_qt_to_anki():
         'fuzzy': window.label_fuzzy.toHtml() if window.label_fuzzy.toPlainText().strip() else '',
     }
 
-    invoke("updateNoteFields",
+    r = invoke("updateNoteFields",
             note={
                 "id": int(window.anki_id),
                 "fields": word_info
             })
+    if not r or r.get('error'):
+        # not saved (note open in an Anki editor, a sync running, no
+        # answer): save stays lit for another try, and the user is told
+        alog('save: updateNoteFields failed: %s'
+             % (r.get('error') if r else 'no answer'))
+        window._toast = Toast(ui('save_failed'), duration=3000)
+        round_finish_all()
+        return
     for i in range(len(anki_list)):
         if str(anki_list[i][0]) == str(window.anki_id):
             if word:          # empty box = recalled note, keep old label
@@ -6099,6 +6130,44 @@ STOP_NOW = -1.0            # set_end(STOP_NOW): stop gracefully asap
 
 _play_session = None       # current AudioPlayback, replaced on each play
 
+_pa = None                 # the PortAudio session every playback shares
+_pa_out = None             # its MME Sound Mapper output device
+_pa_no_mapper = False      # no Sound Mapper: each play opens its own session
+_pa_lock = threading.Lock()
+
+
+def _pa_session():
+    # Opening a PortAudio session costs 40-100 ms; doing it once (warmed
+    # up at start-up) instead of on every play makes playback start that
+    # much sooner. A kept session would keep the default output device of
+    # start-up, so playback goes to the MME Sound Mapper, which follows the
+    # system's CURRENT default device at every stream open (headphones
+    # plugged in later still get the sound). Returns (session, device), or
+    # (None, None) when there is no Sound Mapper: the caller then opens a
+    # session of its own, as every play did before
+    global _pa, _pa_out, _pa_no_mapper
+    with _pa_lock:
+        if _pa is None and not _pa_no_mapper:
+            p = pyaudio.PyAudio()
+            out = None
+            try:
+                mme = p.get_host_api_info_by_type(pyaudio.paMME)
+                for j in range(mme['deviceCount']):
+                    d = p.get_device_info_by_host_api_device_index(
+                        mme['index'], j)
+                    if d.get('maxOutputChannels', 0) > 0 \
+                            and 'Sound Mapper' in d.get('name', ''):
+                        out = d['index']
+                        break
+            except Exception:
+                out = None
+            if out is None:
+                p.terminate()
+                _pa_no_mapper = True
+            else:
+                _pa, _pa_out = p, out
+        return _pa, _pa_out
+
 
 class AudioPlayback:
 
@@ -6210,24 +6279,34 @@ class AudioPlayback:
         self._stop.clear()
 
         def worker():
-            p = pyaudio.PyAudio()
-            # try default output device, fall back to first available
-            output_device_index = None
+            # the kept session (see _pa_session); the fade-in / fade-out,
+            # set_end / STOP_NOW and abort() all live in _gen and are
+            # untouched
+            shared, output_device_index = _pa_session()
+            p = shared or pyaudio.PyAudio()
+            if shared is None:
+                # no Sound Mapper: a session of its own, as before - try
+                # the default output device, fall back to first available
+                try:
+                    p.get_default_output_device_info()
+                except OSError:
+                    for i in range(p.get_device_count()):
+                        info = p.get_device_info_by_index(i)
+                        if info.get('maxOutputChannels', 0) > 0:
+                            output_device_index = i
+                            break
+                    if output_device_index is None:
+                        p.terminate()
+                        return  # no output device at all, silently abort
             try:
-                p.get_default_output_device_info()
+                stream = p.open(format=p.get_format_from_width(self.sampwidth),
+                                channels=self.channels, rate=self.rate,
+                                output=True,
+                                output_device_index=output_device_index)
             except OSError:
-                for i in range(p.get_device_count()):
-                    info = p.get_device_info_by_index(i)
-                    if info.get('maxOutputChannels', 0) > 0:
-                        output_device_index = i
-                        break
-                if output_device_index is None:
+                if shared is None:
                     p.terminate()
-                    return  # no output device at all, silently abort
-            stream = p.open(format=p.get_format_from_width(self.sampwidth),
-                            channels=self.channels, rate=self.rate,
-                            output=True,
-                            output_device_index=output_device_index)
+                return  # no output device at all, silently abort
             play_start = time.time()
             for data in self._gen(start_frame):
                 if self._stop.is_set():
@@ -6235,7 +6314,8 @@ class AudioPlayback:
                 stream.write(data)
             stream.stop_stream()
             stream.close()
-            p.terminate()
+            if shared is None:
+                p.terminate()
             play_log.append((play_start, time.time()))
 
         self._thread = threading.Thread(target=worker, daemon=True)
@@ -6544,7 +6624,7 @@ def open_default_search(term):
     if google_reachable:
         url = "https://www.google.com/search?q=" + quote_plus(term)
     else:
-        url = "https://www.bing.com/search?q=.com/s?wd=" + quote_plus(term)
+        url = "https://cn.bing.com/search?q=" + quote_plus(term)
     webbrowser.open(url)
 
 
@@ -7244,7 +7324,7 @@ def anki_create_deck():
 
 
 def anki_create_model():
-    ANKI_MODEL_VERSION = 13
+    ANKI_MODEL_VERSION = 14
     FRONT_TEMPLATE = r"""<div id="apHead">
 <div id="spellText" class="ap-big">{{spell}}</div>
 <div id="pronLine" class="ap-small"><span id="pron">{{pron}}</span></div>
@@ -8460,6 +8540,7 @@ window._apCfg = {
           let currentSource = null;
           let currentGain = null;
           let curVol = 1, curFadeOutS = 0, fadeArmed = false;
+          let pinned = null;  // the clip's end on the audio clock while hidden (pinEnd)
           let rebuilds = 0;   // zombie-clock rebuild quota per visit/tap
           let webStart = 0;
           let webOffset = 0;
@@ -8797,6 +8878,9 @@ window._apCfg = {
                   webOffset: webOffset,
               };
               rafId = requestAnimationFrame(watchProgress);
+              // started while hidden (a replay in the background): the
+              // audio clock ends it, see pinEnd
+              if (document.visibilityState === "hidden") pinEnd();
           }
           function watchProgress() {
               if (_apMyGen !== window.top._apGen) { rafId = null; return; }
@@ -9111,6 +9195,58 @@ window._apCfg = {
                   try { renderScreenshot(); } catch (e) {}
               }
           }
+          // App in the background (iPhone: the 'playback' audio session
+          // keeps the sound going there): no animation frame runs, so
+          // watchProgress cannot end the clip at the drag end and it would
+          // play to the end of the file. On hide the end goes onto the
+          // audio clock - the same fade-out and stop at endT - and a page
+          // sequence stops after this clip (user 12-12). Back in front
+          // before the end, watchProgress takes over again.
+          function pinEnd() {
+              if (!currentSource || !currentGain || !audioCtx) return;
+              if (pinned && pinned.src === currentSource) return;
+              const n = audioCtx.currentTime;
+              const endAt = webStart + (endT - webOffset);
+              if (endAt <= n) return;      // over already: watchProgress ends it
+              const g = currentGain.gain;
+              const fadeAt = Math.max(n, endAt - curFadeOutS);
+              // the fade-out watchProgress would arm; it is undone on return
+              // only if it has not begun by then
+              const undo = !fadeArmed && curFadeOutS > 0 && fadeAt > n;
+              if (!fadeArmed && curFadeOutS > 0) {
+                  if (undo) {
+                      g.setValueAtTime(curVol, fadeAt);
+                  } else {
+                      g.cancelScheduledValues(n);
+                      g.setValueAtTime(g.value, n);
+                  }
+                  g.linearRampToValueAtTime(0, endAt);
+              }
+              try { currentSource.stop(endAt + 0.05); } catch (e) {}
+              pinned = { src: currentSource, gain: currentGain,
+                         fadeAt: fadeAt, endAt: endAt, undo: undo };
+          }
+          function unpinEnd() {
+              const p = pinned;
+              pinned = null;
+              if (!p || p.src !== currentSource || !audioCtx) return;
+              const n = audioCtx.currentTime;
+              if (n >= p.endAt) return;    // ended on the clock: watchProgress tidies up
+              // still playing: a later stop replaces the pinned one, and a
+              // fade-out not begun yet goes - the handle may be dragged again
+              try { p.src.stop(n + 3600); } catch (e) {}
+              if (p.undo && n < p.fadeAt) p.gain.gain.cancelScheduledValues(p.fadeAt);
+          }
+          function onHideForEnd() {
+              if (_apMyGen !== window.top._apGen) return;
+              if (document.visibilityState === "hidden") {
+                  if (window._apSeqStop) window._apSeqStop();
+                  pinEnd();
+              } else {
+                  unpinEnd();
+              }
+          }
+          addTracked(document, "visibilitychange", onHideForEnd);
           function onVisible() {
               if (document.visibilityState === "visible") {
                   rebuilds = 0;
@@ -10613,14 +10749,21 @@ def round_finish_all():
 
 def _init_dict():
     global _conn_dict
-    path = os.path.join(BASE, 'dict.db')
-    if not os.path.exists(path):
-        print(f'dict.db not found at {path}')
-        return
-    conn = sqlite3.connect(path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    _conn_dict = conn
-    _conn_dict_ready.set()
+    try:
+        path = os.path.join(BASE, 'dict.db')
+        if not os.path.exists(path):
+            print(f'dict.db not found at {path}')
+            return
+        conn = sqlite3.connect(path, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        _conn_dict = conn
+    except Exception as e:
+        print('dict.db could not be opened: %r' % e)
+    finally:
+        # set even with no dictionary: lookups then find nothing
+        # (search_dict catches the missing connection) instead of the
+        # first capture waiting forever
+        _conn_dict_ready.set()
 
 
 def start_dict():
@@ -10633,6 +10776,8 @@ def start_dict():
 
 
 start_dict()
+# playback's audio session, ready before the first play (~0.1 s)
+threading.Thread(target=_pa_session, daemon=True).start()
 max_fps = [row[:]
            for row in config['max_fps']]  # Copy to avoid modifying config
 max_record_time = max_fps[-1][0]
@@ -10817,6 +10962,8 @@ class MainWindow(QMainWindow):
     hide_signal = pyqtSignal()
     slider_set_signal = pyqtSignal(int)
     copy_text_signal = pyqtSignal(str)
+    ui_call_signal = pyqtSignal(object)   # run a callable on the GUI thread
+    click_away_signal = pyqtSignal(int, int)   # mouse hook: left click at x, y
 
     def __init__(self):
         super().__init__()
@@ -10837,6 +10984,8 @@ class MainWindow(QMainWindow):
         self.slider_set_signal.connect(lambda v: snip.slider.setValue(v))
         self.copy_text_signal.connect(
             lambda text: QApplication.clipboard().setText(text))
+        self.ui_call_signal.connect(lambda fn: fn())
+        self.click_away_signal.connect(_hide_on_click_away)
 
     def restore_position(self):
         pos = config.get('window_pos')
