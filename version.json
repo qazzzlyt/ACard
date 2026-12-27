@@ -1,12 +1,12 @@
 {
-  "version": "0.9.0",
-  "sha256": "1ed511a399e7276a7e13399f4527d8d7ae7f5e759151fa179950e872c0b38cbf",
-  "size": 195132360,
+  "version": "1.0.0",
+  "sha256": "bd0765f37b5ef40c3f81a5f04e382ed3824af50f778c2ac5a37b3f4bff961100",
+  "size": 195140072,
   "mirrors": [
-    "https://pub-78bde70cc75344bfb88a764dc7565c84.r2.dev/0.9.0/ACard.exe",
-    "https://github.com/qazzzlyt/ACard/releases/download/0.9.0/ACard.exe",
-    "https://gh-proxy.com/https://github.com/qazzzlyt/ACard/releases/download/0.9.0/ACard.exe"
+    "https://pub-78bde70cc75344bfb88a764dc7565c84.r2.dev/1.0.0/ACard.exe",
+    "https://github.com/qazzzlyt/ACard/releases/download/1.0.0/ACard.exe",
+    "https://gh-proxy.com/https://github.com/qazzzlyt/ACard/releases/download/1.0.0/ACard.exe"
   ],
   "notes": "",
-  "pub_date": "2026-12-13T15:40:29Z"
+  "pub_date": "2026-12-27T03:24:29Z"
 }

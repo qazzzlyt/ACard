@@ -1,4 +1,4 @@
-__version__ = "0.9.0"
+__version__ = "1.0.0"
 
 # ── Auto-updater ──────────────────────────────────────────────────────────────
 import hashlib, json, os, shutil, subprocess, sys
@@ -772,6 +772,10 @@ UI_TEXT = {
                       '没在 Anki 里删掉，卡还在'),
     'note_gone': ('This card is no longer in Anki', '这张卡在 Anki 里已经没有了'),
     'note_unread': ('Could not read the card from Anki', '没能从 Anki 读到这张卡'),
+    'add_failed': ('Not saved: Anki refused the card "%s"',
+                   'Anki 没收下「%s」，这张卡没存上'),
+    'add_no_answer': ('No answer from Anki - the card "%s" may not be saved',
+                      'Anki 没有回应，「%s」这张卡可能没存上'),
     'donate': ('Donate', '捐助'),
     'afadian': ('afadian', '爱发电'),
     'patreon': ('Patreon', 'Patreon'),
@@ -785,14 +789,44 @@ def load_config():
     import json
     path = os.path.join(user_config_dir('ACard', appauthor=False),
                         'config.json')
+
+    def read(p):
+        # utf-8-sig: Notepad may have put a BOM in front
+        with open(p, 'r', encoding='utf-8-sig') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError('no settings in it')
+        return data
+
+    def write(data):
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+
     try:
-        with open(path, 'r', encoding='utf-8') as f:
-            config = json.load(f)
+        config = read(path)
     except FileNotFoundError:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(DEFAULT_CONFIG, f, indent=4, ensure_ascii=False)
+        write(DEFAULT_CONFIG)
         config = DEFAULT_CONFIG
+    except ValueError as e:
+        # unreadable (a power cut while it was written, a slip in an edit by
+        # hand): ACard would never start again. Go on with the copy kept at
+        # the last good start, or with the defaults
+        try:
+            config, used = read(path + '.bak'), 'the copy of the last start'
+        except (OSError, ValueError):
+            config, used = DEFAULT_CONFIG, 'the defaults'
+        print('[config] config.json is broken (%s), using %s' % (e, used))
+        try:
+            os.replace(path, path + '.broken')      # kept for a look
+        except OSError:
+            pass
+        write(config)
+    else:
+        try:
+            shutil.copyfile(path, path + '.bak')    # for the case above
+        except OSError as e:
+            print('[config] no copy made: %r' % e)
     return path, config
 
 
@@ -826,7 +860,7 @@ _config_lock = threading.Lock()
 def update_config(key, value):
     with _config_lock:  # serialize writers, prevent lost updates
         try:
-            with open(config_path, 'r', encoding='utf-8') as f:
+            with open(config_path, 'r', encoding='utf-8-sig') as f:
                 data = json.load(f)
         except FileNotFoundError:
             data = config
@@ -1027,8 +1061,11 @@ def check_dup():
     import psutil
     lockfile = os.path.join(tempfile.gettempdir(), 'acard.lock')
     if os.path.exists(lockfile):
-        with open(lockfile) as f:
-            pid = int(f.read())
+        try:
+            with open(lockfile) as f:
+                pid = int(f.read())
+        except ValueError:      # emptied by a power cut: nobody's lock
+            pid = -1
         if psutil.pid_exists(pid):
             try:
                 proc = psutil.Process(pid)
@@ -1117,6 +1154,12 @@ def _hide_on_click_away(x, y):
     # inside a low-level hook slow it down, and Windows silently removes
     # a hook that answers too slowly
     global hide_on_click
+    if hotkey_mode == 0:
+        # a new hotkey is awaited: a click outside ACard calls it off, or the
+        # first key typed over there would become the hotkey
+        if not window.geometry().contains(QPoint(x, y)):
+            on_hotkey_captured()
+        return
     if (hide_on_click and window.isVisible()
             and QApplication.activePopupWidget() is None
             and not window.geometry().contains(QPoint(x, y))
@@ -1127,6 +1170,8 @@ def _hide_on_click_away(x, y):
 
 def _mouse_hook_proc(nCode, wParam, lParam):
     global lock_length, _rb_down_suppressed, last_slider_time_ms
+    if nCode >= 0 and pressed_mouse_hotkey(wParam, lParam):  # HKDEBUG
+        hk_log(f'MOUSE {_wm_to_btn_str(wParam, lParam)}')    # HKDEBUG
 
     def passthrough():
         return windll.user32.CallNextHookEx(None, nCode, wParam,
@@ -1142,6 +1187,9 @@ def _mouse_hook_proc(nCode, wParam, lParam):
                 hk = {'type': 'mouse', 'button': btn_str}
                 update_config('hotkey', [hk])
                 window.hotkey_captured_signal.emit()
+        elif wParam == WM_LBUTTONDOWN:
+            info = cast(lParam, POINTER(MSLLHOOKSTRUCT))[0]
+            window.click_away_signal.emit(info.pt.x, info.pt.y)
         return passthrough()
 
     elif hotkey_mode == 1:
@@ -1202,12 +1250,15 @@ def _start_mouse_hook():
     """Start the low-level mouse hook in its own thread."""
     HOOKPROC = WINFUNCTYPE(c_long, c_int, wintypes.WPARAM, wintypes.LPARAM)
     cb = HOOKPROC(_mouse_hook_proc)
-    # Override argtypes set by pynput to use our own HOOKPROC type
-    windll.user32.SetWindowsHookExW.argtypes = [
+    # Our own user32 object, not windll.user32: pynput shares that one, and
+    # its keyboard hook is being set up in another thread right now. With our
+    # HOOKPROC type on the shared function pynput's call could fail, and the
+    # keyboard hotkey was dead until the next start
+    user32.SetWindowsHookExW.argtypes = [
         c_int, HOOKPROC, c_void_p, c_ulong
     ]
-    windll.user32.SetWindowsHookExW.restype = c_void_p
-    hook = windll.user32.SetWindowsHookExW(WH_MOUSE_LL, cb, None, 0)
+    user32.SetWindowsHookExW.restype = c_void_p
+    hook = user32.SetWindowsHookExW(WH_MOUSE_LL, cb, None, 0)
     msg = wintypes.MSG()
     while windll.user32.GetMessageW(byref(msg), None, 0, 0) != 0:
         windll.user32.TranslateMessage(byref(msg))
@@ -1229,10 +1280,26 @@ MODIFIER_KEYS = {
 }
 
 
+_held_keys = {}     # key that is down -> when it was last reported down
+
+
+def _key_id(key):
+    # the same key whatever character the modifiers turn it into
+    return getattr(key, 'vk', None) or key
+
+
 def on_press(key):
     global current_modifiers, lock_length
     if key in MODIFIER_KEYS:
         current_modifiers.add(key)
+    # Windows reports a held key as pressed again and again: the hotkey held
+    # down opened and closed the snip in turns. The first repeat comes after
+    # 1 s at most; anything later is a new press whose release was missed
+    now = time.monotonic()
+    repeat = now - _held_keys.get(_key_id(key), -9.0) < 1.2
+    _held_keys[_key_id(key)] = now
+    if not repeat and pressed_keyboard_hotkey(key):   # HKDEBUG
+        hk_log(f'KEY {key}')                          # HKDEBUG
     if hotkey_mode == 0:
         if key not in MODIFIER_KEYS:  # only record when a non-modifier key is pressed
             mods = []
@@ -1269,7 +1336,7 @@ def on_press(key):
             update_config('hotkey', [hk])
             window.hotkey_captured_signal.emit()
     elif hotkey_mode == 1:
-        if pressed_keyboard_hotkey(key):
+        if not repeat and pressed_keyboard_hotkey(key):
             on_click_snip()
         if any(k in current_modifiers
                for k in (keyboard.Key.ctrl, keyboard.Key.ctrl_l,
@@ -1301,7 +1368,8 @@ def on_press(key):
             window.slider_set_signal.emit(snip.slider.minimum())
         elif key == keyboard.Key.end:
             window.slider_set_signal.emit(snip.slider.maximum())
-        elif key == keyboard.Key.esc or pressed_keyboard_hotkey(key):
+        elif key == keyboard.Key.esc or (not repeat
+                                         and pressed_keyboard_hotkey(key)):
             window.close_snip_signal.emit(False)
 
 
@@ -1350,8 +1418,129 @@ def pressed_keyboard_hotkey(key):
 
 def on_release(key):
     global current_modifiers
+    _held_keys.pop(_key_id(key), None)
     if key in MODIFIER_KEYS:
         current_modifiers.discard(key)
+
+
+# ==== HKDEBUG BEGIN — delete this whole block when done =====================
+HK_DEBUG = True
+
+
+def _hk_printer():
+    # prints what hk_log queued. Not printed inside the hooks: a console
+    # write can stall (a selection in the console window holds every write
+    # until it ends), and Windows silently removes a low-level hook that
+    # answers too slowly - the hotkey would then be dead until a restart
+    while True:
+        line = _hk_lines.get()
+        try:
+            print(line)
+        except Exception:
+            pass
+
+
+import queue
+_hk_lines = queue.SimpleQueue()
+if HK_DEBUG:
+    threading.Thread(target=_hk_printer, name='hk_printer',
+                     daemon=True).start()
+
+
+def hk_log(what):
+    """One line per press of the configured hotkey, dumping everything that
+    can affect whether the hotkey fires and whether snip can be exited.
+
+    The format is uniform on purpose: every field is key=value, no value
+    ever contains a space, and fields are separated by exactly one space -
+    so any single field greps cleanly out of the log.
+
+    Runs on the mouse / keyboard hook threads, so every read is defensive:
+    one broken field must never cost the whole line. The line is only queued
+    here; _hk_printer prints it.
+    """
+    if not HK_DEBUG:
+        return
+
+    def g(fn):
+        """fn()'s value as a space-free string; never raises."""
+        try:
+            v = fn()
+        except Exception as e:
+            return '<%s>' % type(e).__name__
+        if v is True:
+            return '1'
+        if v is False:
+            return '0'
+        return str(v).replace(' ', '')
+
+    def fmt_hk():
+        out = []
+        for h in config['hotkey']:
+            if h.get('type') == 'mouse':
+                out.append('mouse:%s' % h.get('button'))
+            else:
+                out.append('kb:%s' % '+'.join(
+                    list(h.get('modifiers') or []) + [str(h.get('key', ''))]))
+        return ','.join(out) or '-'
+
+    def fmt_pt(p):
+        return '%d,%d' % (p.x(), p.y()) if p is not None else '-'
+
+    try:
+        s = globals().get('snip')
+        w = globals().get('window')
+        now = time.time()
+        fields = (
+            # when, and which hotkey fired
+            ('at', datetime.now().strftime('%H:%M:%S.%f')[:-3]),
+            ('src', str(what).replace(' ', ':')),
+            # what decides whether the hotkey fires at all
+            ('mode', g(lambda: hotkey_mode)),
+            ('hk', g(fmt_hk)),
+            ('since_openclose', g(lambda: round(now - _snip_open_close_time, 2))),
+            ('rb_supp', g(lambda: _rb_down_suppressed)),
+            ('mods', g(lambda: '+'.join(sorted(str(m)[4:]
+                                               for m in current_modifiers)) or '-')),
+            ('kb_alive', g(lambda: keyboard_listener.is_alive())),
+            # snip state: a stuck drag / virtual cursor blocks the exit
+            ('snip_id', g(lambda: id(s) % 100000 if s is not None else '-')),
+            ('snip_vis', g(lambda: s.isVisible())),
+            ('drag', g(lambda: s.dragging)),
+            ('pos_start', g(lambda: fmt_pt(s.start_pos))),
+            ('pos_end', g(lambda: fmt_pt(s.end_pos))),
+            ('raw_on', g(lambda: s._raw_on)),
+            ('vmode', g(lambda: s._vmode)),
+            ('vdrag_slider', g(lambda: s._vslider_drag)),
+            ('vdrag_panel', g(lambda: s._vpanel_drag)),
+            ('vhover', g(lambda: s._vhover)),
+            ('slider', g(lambda: s.slider.value())),
+            ('slider_max', g(lambda: s.slider.maximum())),
+            ('scroll', g(lambda: s._scroll_step)),
+            ('last_ms', g(lambda: s.last_slider_time_ms)),
+            # close_snip does screenshot[slider.value()] -> IndexError risk
+            ('shots', g(lambda: len(screenshot))),
+            ('shot_thread', g(lambda: screenshot_thread_handle.is_alive())),
+            ('shot_stop', g(lambda: screenshot_thread_stop.is_set())),
+            ('lock', g(lambda: lock_length)),
+            ('users', g(lambda: screenshot_users)),
+            # all four 0 while nothing is running means a round died halfway
+            # and every later check_processing will burn its full 5 s
+            ('rd_display', g(lambda: round_display.is_set())),
+            ('rd_anki_id', g(lambda: round_anki_id_generated.is_set())),
+            ('rd_audio_done', g(lambda: round_audio_analysis_start_time_done.is_set())),
+            ('rd_audio_sent', g(lambda: round_anki_audio_sent.is_set())),
+            # window + signal wiring; close_recv > 1 means duplicate connects
+            ('win_vis', g(lambda: w.isVisible())),
+            ('page', g(lambda: w.stack.currentIndex())),
+            ('hide_on_click', g(lambda: hide_on_click)),
+            ('close_recv', g(lambda: w.receivers(w.close_snip_signal))),
+        )
+        _hk_lines.put('[HK] ' + ' '.join('%s=%s' % kv for kv in fields))
+    except Exception as e:
+        _hk_lines.put('[HK] log failed: %r' % (e,))
+
+# ==== HKDEBUG END ==========================================================
 
 
 _snip_open_close_time = 0
@@ -1593,10 +1782,20 @@ def screenshot_logout():
     print('screenshot_users: ' + str(screenshot_users))
 
 
+def monitor_in_use(sct):
+    # index in sct.monitors of the screen ACard works on: the one chosen in
+    # the settings, or the first while that one is not connected. The setting
+    # itself stays, for when the screen is back
+    chosen, count = config.get('monitor_index'), len(sct.monitors)
+    if isinstance(chosen, int) and 1 <= chosen < count:
+        return chosen
+    return 1 if count > 1 else 0
+
+
 def screenshot_thread():
     global this_screenshot_time, high_cpu_seconds
     sct = mss()
-    mon = sct.monitors[config['monitor_index']]  # test
+    mon = sct.monitors[monitor_in_use(sct)]  # test
     while True:
         qimg_rgb, width, height = screenshot_qimg_rgb(sct, mon)
         
@@ -1834,7 +2033,7 @@ class Snip(QWidget):
         self.audio = None
 
         self.sct = mss()
-        self.mon = self.sct.monitors[config['monitor_index']]  # test
+        self.mon = self.sct.monitors[monitor_in_use(self.sct)]  # test
         self.setGeometry(self.mon["left"], self.mon["top"], self.mon["width"],
                          self.mon["height"])
 
@@ -2563,7 +2762,9 @@ def resize_window_height():
     ex = window.label_definition
     ex.setVisible(True)
     doc = ex.document()
-    doc.setTextWidth(content_width)
+    # its box has a border of 1 px on each side: a line that just fits the
+    # full width wraps in there, and the last line was cut off
+    doc.setTextWidth(content_width - 2)
     eh = int(math.ceil(doc.size().height())) + 8
     ex.setFixedHeight(eh)
     h += eh
@@ -2980,7 +3181,11 @@ class Toast(QWidget):
         )
         label.adjustSize()
         self.resize(label.size())
-        self.move(QCursor.pos() + QPoint(16, 16))
+        # next to the pointer, but all of it on the screen
+        screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        area, pos = screen.geometry(), QCursor.pos() + QPoint(16, 16)
+        self.move(max(area.left(), min(pos.x(), area.right() - self.width())),
+                  max(area.top(), min(pos.y(), area.bottom() - self.height())))
         self.show()
         QTimer.singleShot(duration, self.close)
 
@@ -3281,6 +3486,28 @@ def quad_to_smaller_rect(points):
     x2 = min(points[1].x(), points[2].x())  # right: take smaller
     y1 = max(points[0].y(), points[1].y())  # top:   take larger
     y2 = min(points[2].y(), points[3].y())  # bottom: take smaller
+    dx, dy = points[1].x() - points[0].x(), points[1].y() - points[0].y()
+    ex, ey = points[3].x() - points[0].x(), points[3].y() - points[0].y()
+    w, h = math.hypot(dx, dy), math.hypot(ex, ey)
+    if min(x2 - x1, y2 - y1) < min(w, h) / 4:
+        # slanted text: hardly anything is left between the edges, or less
+        # than nothing (a negative size, and the card got no sound). Take
+        # the largest upright rect that fits into the slanted box, around
+        # its middle - a piece of the text is enough to compare frames with.
+        # The slant is read off the longer side, which is more exact
+        sin, cos = ((abs(dy) / w, abs(dx) / w) if w >= h else
+                    (abs(ex) / h, abs(ey) / h))
+        half = min(w, h) / 2
+        if half < sin * cos * max(w, h) or abs(sin - cos) < 1e-6:
+            rw, rh = ((half / sin, half / cos) if w >= h else
+                      (half / cos, half / sin))
+        else:
+            cos2 = cos * cos - sin * sin
+            rw, rh = (w * cos - h * sin) / cos2, (h * cos - w * sin) / cos2
+        cx = sum(p.x() for p in points) / 4
+        cy = sum(p.y() for p in points) / 4
+        return QRect(round(cx - rw / 2), round(cy - rh / 2),
+                     max(1, round(rw)), max(1, round(rh)))
     margin = min(x2 - x1, y2 - y1) * 0.2
     return QRect(round(x1 + margin), round(y1 + margin),
                  round(x2 - x1 - margin * 2), round(y2 - y1 - margin * 2))
@@ -3753,6 +3980,14 @@ def anki_merge_into(target_id, fields):
     return True
 
 
+def anki_add_failed(text, word):
+    # worker thread. The word is in the message: with Anki closed this comes
+    # half a minute late, when the next one may be on show already
+    def show():
+        window._toast = Toast(ui(text) % word[:20], duration=5000)
+    window.ui_call_signal.emit(show)
+
+
 def anki_new_note(fields, qimg_full, anki_new_note_time_stamp,
                   merge_target=None):
     global anki_check_needed
@@ -3799,9 +4034,11 @@ def anki_new_note(fields, qimg_full, anki_new_note_time_stamp,
                           })
     if not result:
         alog('addNote: no answer from Anki, no note made')
+        anki_add_failed('add_no_answer', _word)
     if result:
         if result['error']:
             alog('addNote error: %s' % result['error'])
+            anki_add_failed('add_failed', _word)
         else:
             # the new note joins the merge index at once: should the next
             # snip's index rebuild fail (Anki busy), re-snipping this word
@@ -3934,7 +4171,26 @@ def anki_get_and_display(anki_id, anki_check, blank_on_fail=False):
     return preload
 
 
-def anki_delete_note():  # test need more detailed delete
+_delete_busy = False        # a delete is running (it lets events in)
+_delete_done_at = -9.0      # when the last one was over (time.monotonic)
+
+
+def anki_delete_note():
+    # one click, one card: the second click of a double click arrives when
+    # the next card is on show already, and deleted that one too
+    global _delete_busy, _delete_done_at
+    if _delete_busy or time.monotonic() - _delete_done_at < 0.5:
+        window.delete_btn.setChecked(_delete_busy)   # the click toggled it
+        return
+    _delete_busy = True
+    try:
+        _delete_shown_note()
+    finally:
+        _delete_busy = False
+        _delete_done_at = time.monotonic()
+
+
+def _delete_shown_note():  # test need more detailed delete
     global anki_check_needed, _qt_seq_gen
     _qt_seq_gen += 1     # cancel any running page sequence
     # stop audio only if what is playing IS the note being deleted;
@@ -4074,14 +4330,20 @@ def anki_sync(after=None):
 # invoke(). Errors come back typed: (type, message), e.g. ('busy', '...')
 
 
+def anki_post(url, **kwargs):
+    # AnkiConnect is on this PC: always go there directly. A system proxy
+    # that does not leave out 127.0.0.1 would answer in its place
+    return requests.post(url, proxies={'http': None, 'all': None}, **kwargs)
+
+
 def anki_rpc(method, **params):
     # one v1 call: (result, error), error being (type, message) or None.
     # Never raises: a dead connection is ('connection', ...)
     try:
-        r = requests.post(ANKI_URL + '/api/v1',
-                          json={'jsonrpc': '2.0', 'id': 1,
-                                'method': method, 'params': params},
-                          timeout=30).json()
+        r = anki_post(ANKI_URL + '/api/v1',
+                      json={'jsonrpc': '2.0', 'id': 1,
+                            'method': method, 'params': params},
+                      timeout=30).json()
     except Exception as e:
         return None, ('connection', repr(e))
     if r.get('error'):
@@ -4191,13 +4453,13 @@ def invoke(action, **params):
     # closed. A write Anki finishes late may still land
     on_gui = threading.current_thread() is threading.main_thread()
     try:
-        return requests.post(ANKI_URL,
-                             json={
-                                 "action": action,
-                                 "params": params,
-                                 "version": 6
-                             },
-                             timeout=(2, 3 if on_gui else 15)).json()
+        return anki_post(ANKI_URL,
+                         json={
+                             "action": action,
+                             "params": params,
+                             "version": 6
+                         },
+                         timeout=(2, 3 if on_gui else 15)).json()
     except (requests.RequestException, ValueError) as e:
         alog('%s: no answer from Anki (%s)' % (action, type(e).__name__))
         return None
@@ -4217,8 +4479,8 @@ def anki_ready():
     if not anki_connect_is_running():
         return False, 'port %d closed' % ANKI_PORT
     try:
-        r = requests.post(ANKI_URL, json={'action': 'deckNames', 'version': 6},
-                          timeout=5).json()
+        r = anki_post(ANKI_URL, json={'action': 'deckNames', 'version': 6},
+                      timeout=5).json()
     except Exception as e:
         return False, 'no answer (%s)' % type(e).__name__
     if isinstance(r, dict) and r.get('error') is None \
@@ -4851,6 +5113,15 @@ def english_candidates(c, word):
     return cands, truncs
 
 
+def half_width(s):
+    """JMdict writes Latin letters and digits full width; show and save them
+    as ordinary ones. A headword without any of them stays as it is."""
+    if not re.search('[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]', s or ''):
+        return s
+    return ''.join(chr(ord(c) - 0xfee0) if '\uff01' <= c <= '\uff5e' else c
+                   for c in s)
+
+
 def search_dict(word):
     result = {
         "spell": word,
@@ -5080,9 +5351,10 @@ def search_dict(word):
 
         blocks = []
         for r in fuzzy_entries[:3]:
-            header = f'{r["spell"]}　{r["pron"]}'.strip()
+            header = f'{half_width(r["spell"])}　{r["pron"]}'.strip()
             blocks.append(f'{header}<br>{r["definition"]}')
         result["fuzzy"] = "<br><br>".join(blocks)
+        result["spell"] = half_width(result["spell"])
 
     except Exception as e:
         import traceback
@@ -5179,8 +5451,8 @@ def get_base_forms(word, with_trunc=True):
         (rf'^(.*[{_IC}])た$', r'\1る'),
         (rf'^(.*[{_IC}])ない$', r'\1る'),
         (rf'^(.*[{_IC}])ます$', r'\1る'),
-        (rf'^(.*[{_IC}])られ', r'\1る'),
-        (rf'^(.*[{_IC}])させ', r'\1る'),
+        (rf'^(.*[{_IC}])られ.*$', r'\1る'),
+        (rf'^(.*[{_IC}])させ.*$', r'\1る'),
         (rf'^(.*[{_IC}])よう$', r'\1る'),
         (rf'^(.*[{_IC}])れば$', r'\1る'),
         (rf'^(.*[{_IC}])ろ$', r'\1る'),  # imperative: 食べろ → 食べる
@@ -5566,7 +5838,7 @@ def setup_editable_result_box(widget, all_boxes):
 def set_qt_layout():
     window.anki_id = None
 
-    mon = snip.sct.monitors[config['monitor_index']]
+    mon = snip.mon
     screen_h = mon['height']
     font_size_large = max(20, int(screen_h * 0.015))
     font_size_small = max(10, int(screen_h * 0.006))
@@ -5967,7 +6239,7 @@ def set_qt_layout():
                             1):  # skip monitors[0] (virtual desktop)
         window.screen_combo.addItem(
             f"{ui('monitor')} {i}  {mon['width']}x{mon['height']}")
-    window.screen_combo.setCurrentIndex(config['monitor_index'] -
+    window.screen_combo.setCurrentIndex(monitor_in_use(snip.sct) -
                                         1)  # monitors[1] = index 0 in combo
     screen_row = QHBoxLayout()
     screen_label = QLabel(ui('monitor'))
@@ -6744,6 +7016,8 @@ def toggle_settings():
 
 
 def toggle_to_main():
+    if hotkey_mode == 0:
+        on_hotkey_captured()        # still waiting for a new hotkey: never mind
     if window.stack.currentIndex() != 0:
         window.stack.setCurrentIndex(0)
         window.settings_btn.setChecked(False)
@@ -7348,7 +7622,7 @@ def anki_create_deck():
 
 
 def anki_create_model():
-    ANKI_MODEL_VERSION = 14
+    ANKI_MODEL_VERSION = 15
     FRONT_TEMPLATE = r"""<div id="apHead">
 <div id="spellText" class="ap-big">{{spell}}</div>
 <div id="pronLine" class="ap-small"><span id="pron">{{pron}}</span></div>
@@ -7577,8 +7851,15 @@ def anki_create_model():
    })();
    setTimeout(function () {
        // Preload audio + waveform + play time + image bitmap for the back side
-           var m = `{{audio}}`.match(/src="([^"]+)"/);
-           var fname = m ? m[1] : "";
+           // the file names in a field; an edit in Anki's own editor writes
+           // "&" as "&amp;" there
+           function srcs(html) {
+               var out = [], re = /src="([^"]+)"/g, m;
+               while ((m = re.exec(html))) out.push(m[1].split('&amp;').join('&'));
+               return out;
+           }
+           var sounds = srcs(`{{audio}}`), pics = srcs(`{{screenshot}}`);
+           var fname = sounds[0] || "";
            if (!fname) return;
            if (!window.top._apCache) window.top._apCache = {};
    
@@ -7589,14 +7870,21 @@ def anki_create_model():
                playTime = [+rawPT[1] / 1e6, +rawPT[2] / 1e6];
            }
    
-           // Extract image src from rendered {{screenshot}} HTML
-           function extractImgSrc(html) {
-               var m = /<img[^>]+src="([^"]+)"/.exec(html);
-               return m ? m[1] : null;
+           // the picture of that sound's page. A page can lack one of its
+           // two files; the first picture and the first sound are then no
+           // pair, and the back would show the wrong picture on that page
+           function stem(fn) {
+               var b = fn.replace(/\.[^.]+$/, '');
+               var i = b.lastIndexOf('_');
+               return i < 0 ? fn : b.slice(0, i);
            }
-   
-           var screenshotHtml = `{{screenshot}}`;
-           var imgSrc = extractImgSrc(screenshotHtml);
+           var imgSrc = pics.filter(function (p) { return stem(p) === stem(fname); })[0] || null;
+           // cards older than the paired names: one picture, one sound, and
+           // the back makes one page of them too
+           if (!imgSrc && pics.length === 1 && sounds.length === 1 && !playTime) {
+               var quad = pics[0].match(/_p(\d+(?:-\d+){7})\.[^.]+$/);
+               if (!quad || !/[1-9]/.test(quad[1])) imgSrc = pics[0];
+           }
            var bitmapPromise = null;
            if (imgSrc && typeof createImageBitmap === "function") {
                bitmapPromise = fetch(imgSrc)
@@ -8038,8 +8326,9 @@ window._apCfg = {
         return i < 0 ? fn : b.slice(0, i);
     }
     function srcs(html) {
+        // an edit in Anki's own editor writes "&" in a name as "&amp;"
         var out = [], re = /src="([^"]+)"/g, m;
-        while ((m = re.exec(html))) out.push(m[1]);
+        while ((m = re.exec(html))) out.push(m[1].split('&amp;').join('&'));
         return out;
     }
     var caps = [], byStem = {};
@@ -8205,7 +8494,7 @@ window._apCfg = {
              function done(bm) {
                  cache.bitmap = bm;
                  _rebuildBusy = false;
-                 try { renderScreenshot(); } catch (e) {}
+                 try { renderScreenshot(); drawBox(); } catch (e) {}
              }
              function refetch() {
                  var _src3 = window._apCap().img;
@@ -8235,6 +8524,9 @@ window._apCfg = {
              var canvas = document.getElementById('word-img-canvas');
              var fallback = document.getElementById('word-img-fallback');
              if (!canvas) return;
+             // the message of a missing picture (showImgError) is one page's
+             var oldErr = document.getElementById('apImgErr');
+             if (oldErr) oldErr.parentNode.removeChild(oldErr);
              var fname = window._apCap().mp3 || "";
              var cache = window.top._apCache && window.top._apCache[fname];
              var bitmap = cache && cache.bitmap;
@@ -8283,9 +8575,20 @@ window._apCfg = {
              }
              function showImgError() {
                  // the image file is not on this device yet (sync not finished):
-                 // say so in the card's language, instead of the app's broken image
-                 fallback.innerHTML = '<div style="color:#c00">' + window._apT('imgFail') +
-                     '<br>' + window._apT('checkSync') + '</div>';
+                 // say so in the card's language, instead of the app's broken
+                 // image - on this page only, the others may have theirs
+                 if (window._apCap().img !== _curImg || document.getElementById('apImgErr')) return;
+                 fbImg.style.display = 'none';
+                 var err = document.createElement('div');
+                 err.id = 'apImgErr';
+                 err.style.color = '#c00';
+                 err.innerHTML = window._apT('imgFail') + '<br>' + window._apT('checkSync');
+                 fallback.appendChild(err);
+                 // no picture has given the frame its size yet: without one
+                 // this message and the sound strip have no room at all. Take
+                 // the shape of a video picture
+                 if (!window._apFrame) ensureFrame(16, 9);
+                 drawBox();
              }
              if (fbImg) {
              if (fbImg.complete) {
@@ -8326,7 +8629,11 @@ window._apCfg = {
                  if (_fbs[_bi].style.display !== 'none') { fallbackImg = _fbs[_bi]; break; }
              }
              var displayEl = (canvas && canvas.style.display !== 'none') ? canvas : fallbackImg;
-             if (!displayEl) return;
+             if (!displayEl) {
+                 // no picture on this page: the box of the page before goes
+                 document.getElementById('pl').setAttribute('points', '');
+                 return;
+             }
              var natW, natH;
              if (displayEl === canvas) {
              natW = canvas.width;
@@ -8405,6 +8712,7 @@ window._apCfg = {
              if (textWrap) textWrap.style.width = _w;
              var apWrap = document.querySelector('.ap-wrap');
              if (apWrap) apWrap.style.width = _w;
+             if (window._apWaveSized) window._apWaveSized();
              if ((!textWrap || !apWrap) && (fr._rt = (fr._rt || 0) + 1) < 10) {
                  // parse-order guard: siblings below this script may not
                  // exist yet on some hosts - size them once they do
@@ -8436,13 +8744,20 @@ window._apCfg = {
              drawBox();
          }
          var _resizeTimer = null;
-         window.addEventListener('resize', function() {
+         function onResizeReflow() {
              if (_resizeTimer) clearTimeout(_resizeTimer);
              _resizeTimer = setTimeout(reflowFrame,
                  window._apCfg.resizeDebounceMs);
-         });
-         window.addEventListener('orientationchange', function() {
+         }
+         function onTurnReflow() {
              setTimeout(reflowFrame, window._apCfg.resizeSettleMs);
+         }
+         // removed by the next card's front, like the player's listeners:
+         // left in place, every card seen adds one more redraw to a turn
+         if (!window.top._apListeners) window.top._apListeners = [];
+         [['resize', onResizeReflow], ['orientationchange', onTurnReflow]].forEach(function (x) {
+             window.addEventListener(x[0], x[1]);
+             window.top._apListeners.push({ target: window, type: x[0], fn: x[1] });
          });
       </script>
       <div class="ap-wrap">
@@ -8943,12 +9258,27 @@ window._apCfg = {
               updateProgressFromTime(t);
               rafId = requestAnimationFrame(watchProgress);
           }
+          // the strip takes its width from the picture. When the sound is
+          // ready before the picture is, the wave was drawn on a strip
+          // without any width and stayed empty: draw it now
+          window._apWaveSized = function () {
+              if (_apMyGen !== window.top._apGen) return;
+              if (!audioBuffer || canvas.width || !track.clientWidth) return;
+              if (bars) drawWaveformFromBars(bars); else drawWaveform(audioBuffer);
+              updateUI();
+          };
+          let loadNo = 0;     // number of the newest load, see onDecoded
           function loadAudio() {
+              const mine = ++loadNo;
+              // the message of a missing sound (below) is one page's
+              const oldErr = document.getElementById('apSndErr');
+              if (oldErr) oldErr.parentNode.removeChild(oldErr);
               if (!filename) {
                   // audio-less page: keep the strip, clear the wave, hide
                   // the drag handles until a page with audio comes back
                   stopCurrent();
                   audioBuffer = null;
+                  track.style.display = '';
                   try {
                       const _cx = canvas.getContext("2d");
                       _cx.clearRect(0, 0, canvas.width, canvas.height);
@@ -8968,7 +9298,10 @@ window._apCfg = {
               if (!audioCtx) audioCtx = new AudioCtx();
               window.top._apAudioCtx = audioCtx;
               function onDecoded(decoded, prerenderedBars, prerenderedPlayTime) {
-                  if (_apMyGen !== window.top._apGen) return;
+                  // mine: the page was turned again before this sound was
+                  // ready, it must not play on the page shown now
+                  if (_apMyGen !== window.top._apGen || mine !== loadNo) return;
+                  track.style.display = '';
                   hStart.style.display = '';
                   hEnd.style.display = '';
                   rangeEl.style.display = '';
@@ -9023,10 +9356,18 @@ window._apCfg = {
                   .then((buf) => audioCtx.decodeAudioData(buf))
                   .then(onDecoded)
                   .catch((err) => {
-                  document.querySelector(".ap-wrap").innerHTML =
-                      '<div style="color:#c00">' + window._apT('audioFail') +
-                      '<br>' + window._apT('checkSync') + '</div>';
                   console.log("Audio load failed:", err);
+                  if (_apMyGen !== window.top._apGen || mine !== loadNo) return;
+                  // this page's sound is not on this device yet: the message
+                  // takes the strip's place, on this page only
+                  stopCurrent();
+                  audioBuffer = null;
+                  track.style.display = 'none';
+                  const box = document.createElement('div');
+                  box.id = 'apSndErr';
+                  box.style.color = '#c00';
+                  box.innerHTML = window._apT('audioFail') + '<br>' + window._apT('checkSync');
+                  track.parentNode.appendChild(box);
                   });
           }
           loadAudio();
@@ -10555,8 +10896,19 @@ def _cleanup_old_mei():
         if name == current:
             remaining.append(name)  # keep the one in use
             continue
+        if not str(name).startswith('_MEI'):
+            continue                # never delete anything else in there
         path = os.path.join(temp, name)
         if os.path.isdir(path):
+            # python's own dll cannot be deleted while another ACard runs
+            # from that folder: then nothing in it is touched
+            try:
+                for f in os.listdir(path):
+                    if re.fullmatch(r'python3\d+\.dll', f, re.I):
+                        os.remove(os.path.join(path, f))
+            except OSError:
+                remaining.append(name)
+                continue
             shutil.rmtree(path, ignore_errors=True)
         # Keep in list only if deletion failed (still exists), so we retry next time
         if os.path.isdir(path):
@@ -10616,7 +10968,6 @@ config_path, config = load_config()
 ui_index = config.get('ui_index', 0)
 repair_config()
 _record_mei_folder()
-threading.Timer(15, _cleanup_old_mei).start()
 # FreeType instead of Windows' GDI for drawing text: the first drawing of a
 # character costs about a quarter as much, which a new word's definition
 # is full of
@@ -10649,6 +11000,9 @@ anki_thread = threading.Thread(target=open_anki,
 anki_thread.start()  # test
 threading.Thread(target=check_google_reachable,daemon=True).start()
 check_dup()
+# only now: a second launch ends inside check_dup(). Started earlier, its
+# clean-up deleted the unpacked files of the ACard that is running
+threading.Timer(15, _cleanup_old_mei).start()
 
 round_display = threading.Event()
 round_anki_id_generated = threading.Event()
@@ -10674,7 +11028,7 @@ _spell_lock = threading.Lock()  # one rebuild at a time (boot vs a snip)
 def norm_spell(s):
     # merge key: strip html tags and nbsp (hand-edited notes carry both),
     # then compare exactly
-    s = re.sub(r'<[^>]+>', '', s or '')
+    s = half_width(re.sub(r'<[^>]+>', '', s or ''))
     return s.replace('\xa0', '').strip()
 
 
@@ -11057,6 +11411,8 @@ class MainWindow(QMainWindow):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        if hotkey_mode == 0:
+            on_hotkey_captured()    # still waiting for a new hotkey: never mind
         # the first few times ACard goes out of sight, say where it went
         left = config.get('tray_hint_left', 0)
         if left > 0 and not event.spontaneous():
@@ -11102,6 +11458,17 @@ class MainWindow(QMainWindow):
             msg.exec_()
 
 
+def valid_tips(data):
+    # two lists of tips, a tip being [English, Chinese]. show_tip() runs
+    # while ACard starts: with anything else it would never start again
+    return (isinstance(data, list) and len(data) >= 2
+            and all(isinstance(group, list) and group
+                    and all(isinstance(tip, list) and len(tip) >= 2
+                            and all(isinstance(s, str) for s in tip)
+                            for tip in group)
+                    for group in data[:2]))
+
+
 def fetch_tips():
     import urllib.request
     TIP_URL = "https://raw.githubusercontent.com/qazzzlyt/ACard/main/no%20need%20to%20download%2C%20this%20is%20source%20code%20for%20developers/tip.json"
@@ -11109,20 +11476,23 @@ def fetch_tips():
         url = f"{TIP_URL}?t={int(time.time())}"
         with urllib.request.urlopen(url, timeout=5) as response:
             data = json.loads(response.read().decode("utf-8"))
-            if isinstance(data, list):
+            if valid_tips(data):
                 update_config('tip',data)
+            else:
+                print('fetch_tips: tip.json is not in the right form, not used')
     except Exception as e:
         print(f"fetch_tips error: {e}")
 
 
 def show_tip():
-    alltip = config['tip']
+    alltip = (config['tip'] if valid_tips(config['tip'])
+              else DEFAULT_CONFIG['tip'])
     if config['playback_hint_left'] != 0:
         tip = alltip[0]
     else:
         tip = alltip[1]
     window.label_spell.setText(random.choice(tip)[ui_index])
-    mon = snip.sct.monitors[config['monitor_index']]
+    mon = snip.mon
     fit_w = window.label_spell.fontMetrics().horizontalAdvance(
         window.label_spell.text()) + 40           # actual text pixel width + margins
     floor = max(360, int(mon['width'] * 0.2))      # lower bound: keep definition readable
